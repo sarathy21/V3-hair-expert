@@ -1,4 +1,17 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { app, auth, db, isDemoMode as firebaseDemo } from './firebaseConfig';
+import { migrateLocalToFirestore } from './migrateData';
+import { 
+  collection,
+  addDoc,
+  onSnapshot,
+  query,
+  orderBy,
+  deleteDoc,
+  doc,
+  serverTimestamp
+} from 'firebase/firestore';
+import { signInAnonymously, onAuthStateChanged } from 'firebase/auth';
 import { 
   Wallet, 
   Smartphone, 
@@ -78,8 +91,65 @@ export default function SalonManager() {
     }
   }, []);
 
+  // --- Firebase realtime sync (if configured) ---
+  useEffect(() => {
+    if (firebaseDemo) return;
+    let unsubTrans = null;
+    let unsubUsers = null;
+    let unsubAuth = null;
+    setLoading(true);
+    try {
+      // anonymous auth
+      signInAnonymously(auth).catch((e) => console.error('Auth error', e));
+      unsubAuth = onAuthStateChanged(auth, (u) => {
+        // no-op for now; could set currentUser from auth if needed
+      });
+
+      const tq = query(collection(db, 'transactions'), orderBy('date', 'desc'), orderBy('createdAt', 'desc'));
+      unsubTrans = onSnapshot(tq, (snap) => {
+        const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setTransactions(data);
+        setLoading(false);
+      }, (err) => {
+        console.error('Transactions snapshot error', err);
+        setLoading(false);
+      });
+
+      const uq = query(collection(db, 'users'), orderBy('name', 'asc'));
+      unsubUsers = onSnapshot(uq, (snap) => {
+        const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setUsers(data);
+      }, (err) => console.error('Users snapshot error', err));
+    } catch (e) {
+      console.error('Firebase sync failed', e);
+      setLoading(false);
+    }
+
+    return () => {
+      try { unsubTrans && unsubTrans(); } catch(_){}
+      try { unsubUsers && unsubUsers(); } catch(_){}
+      try { unsubAuth && unsubAuth(); } catch(_){}
+    };
+  }, []);
+
   // --- Handlers ---
-  const handleAddTransaction = (data) => {
+  const handleAddTransaction = async (data) => {
+    if (!firebaseDemo && db) {
+      try {
+        await addDoc(collection(db, 'transactions'), {
+          ...data,
+          createdAt: serverTimestamp()
+        });
+        setShowAddModal(false);
+        return;
+      } catch (e) {
+        console.error('Error saving to Firestore:', e);
+        alert('Could not save to cloud: ' + e.message);
+        return;
+      }
+    }
+
+    // Demo/local fallback
     const newTransaction = {
       ...data,
       id: Date.now().toString(),
@@ -88,8 +158,18 @@ export default function SalonManager() {
     setShowAddModal(false);
   };
 
-  const handleDelete = (id) => {
+  const handleDelete = async (id) => {
     if (!confirm('Remove this entry?')) return;
+    if (!firebaseDemo && db) {
+      try {
+        await deleteDoc(doc(db, 'transactions', id));
+        return;
+      } catch (e) {
+        console.error('Error deleting from Firestore:', e);
+        alert('Could not delete from cloud: ' + e.message);
+        return;
+      }
+    }
     setTransactions(prev => prev.filter(t => t.id !== id));
   };
 
@@ -319,9 +399,20 @@ export default function SalonManager() {
                       <div className="font-bold text-sm">{u.name}</div>
                     </button>
                     <button
-                      onClick={(e) => {
+                      onClick={async (e) => {
                         e.stopPropagation();
                         if (!confirm(`Delete user '${u.name}'? This will not remove their past entries.`)) return;
+                        if (!firebaseDemo && db) {
+                          try {
+                            await deleteDoc(doc(db, 'users', u.id));
+                            if (currentUser?.id === u.id) setCurrentUser(null);
+                            return;
+                          } catch (err) {
+                            console.error('Could not delete user from Firestore', err);
+                            alert('Could not delete user: ' + err.message);
+                            return;
+                          }
+                        }
                         setUsers(prev => prev.filter(x => x.id !== u.id));
                         if (currentUser?.id === u.id) setCurrentUser(null);
                       }}
@@ -335,7 +426,20 @@ export default function SalonManager() {
                   </div>
                 ))}
                 {users.length < 5 && (
-                  <AddUserCard onCreate={(name) => {
+                  <AddUserCard onCreate={async (name) => {
+                    if (!firebaseDemo && db) {
+                      try {
+                        const ref = await addDoc(collection(db, 'users'), { name, createdAt: serverTimestamp() });
+                        const newUser = { id: ref.id, name };
+                        setCurrentUser(newUser);
+                        setShowUserModal(false);
+                        return;
+                      } catch (err) {
+                        console.error('Error creating user in Firestore', err);
+                        alert('Could not create user: ' + err.message);
+                        return;
+                      }
+                    }
                     const newUser = { id: Date.now().toString(), name };
                     setUsers(prev => [...prev, newUser]);
                     setCurrentUser(newUser);
@@ -344,6 +448,18 @@ export default function SalonManager() {
                 )}
               </div>
               <div className="text-xs text-gray-400">Tip: if you're new, tap "+ Add" to create your user.</div>
+              {firebaseDemo && <div className="mt-4 pt-3 border-t border-gray-100">
+                <button
+                  onClick={async () => {
+                    await migrateLocalToFirestore();
+                    setShowUserModal(false);
+                  }}
+                  className="w-full bg-blue-600 text-white py-2 px-3 rounded-lg font-medium hover:bg-blue-700 text-sm"
+                >
+                  🔄 Migrate Local Data to Cloud
+                </button>
+                <p className="text-xs text-gray-500 mt-2">Once clicked, all your local transactions and staff will be moved to Firestore.</p>
+              </div>}
             </div>
           </div>
         </div>
@@ -385,13 +501,16 @@ const AddTransactionForm = ({ onSave, defaultDate, onCancel, users = [], current
   const [date, setDate] = useState(defaultDate);
   const [staffId, setStaffId] = useState(currentUser?.id || (users[0] && users[0].id) || '');
 
-  const handleSubmit = (e) => {
+  const [isSaving, setIsSaving] = useState(false);
+
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!amount) return;
+    if (isSaving) return;
 
     const staff = users.find(u => u.id === staffId) || null;
 
-    onSave({
+    const payload = {
       type,
       method: type === 'income' ? method : null,
       amount: parseFloat(amount),
@@ -399,7 +518,22 @@ const AddTransactionForm = ({ onSave, defaultDate, onCancel, users = [], current
       date,
       createdBy: staff ? staff.id : (currentUser ? currentUser.id : 'guest'),
       createdByName: staff ? staff.name : (currentUser ? currentUser.name : 'Guest')
-    });
+    };
+
+    try {
+      setIsSaving(true);
+      const res = onSave(payload);
+      if (res && typeof res.then === 'function') {
+        await res;
+      }
+      // Ensure parent or this form closes the modal
+      if (onCancel) onCancel();
+    } catch (err) {
+      console.error('Save failed in form handler', err);
+      alert('Save failed: ' + (err?.message || err));
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const quickAmounts = [50, 100, 150, 200, 500];
@@ -551,8 +685,8 @@ const AddTransactionForm = ({ onSave, defaultDate, onCancel, users = [], current
         className="w-full border border-gray-200 bg-gray-50 rounded-xl p-3 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
       />
 
-      <button type="submit" className="w-full bg-blue-600 text-white py-4 rounded-xl font-bold shadow-lg active:scale-95 transition-transform mt-2">
-        Save Transaction
+      <button type="submit" disabled={isSaving} className="w-full bg-blue-600 text-white py-4 rounded-xl font-bold shadow-lg active:scale-95 transition-transform mt-2 disabled:opacity-60">
+        {isSaving ? 'Saving...' : 'Save Transaction'}
       </button>
     </form>
   );

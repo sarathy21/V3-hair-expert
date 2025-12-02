@@ -1,1 +1,15 @@
-node_modules
+# Local env
+.env.local
+
+# Build output
+/dist
+
+# Firebase admin key
+peak-woodland-367107-firebase-adminsdk-fbsvc-b7f5dcffcd.json
+
+# Node modules
+node_modules/
+
+# Optional OS files
+.DS_Store
+Thumbs.dbnode_modules
